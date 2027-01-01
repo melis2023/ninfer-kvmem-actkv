@@ -30,7 +30,7 @@ from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorSpec
 from tools.artifact.writer import ArtifactWriter
 from tools.artifact.formats import GGUF_Q4_0, GGUF_Q8_0
-from tools.convert.gguf_blocks import quantize_q4_0, quantize_q8_0
+from tools.convert.gguf_blocks import dequantize_q8_0, quantize_q4_0, quantize_q8_0
 from tools.convert.qwen3_5 import draft_config
 from tools.convert.sources.gguf import BLOCK_FORMATS, TYPE_F32, GGUFFile
 
@@ -171,7 +171,17 @@ class Encoded:
             raise ValueError(f"{tensor}: shape {info.shape}, expected {shape}")
         if info.type_id in BLOCK_FORMATS:
             fmt = BLOCK_FORMATS[info.type_id]
-            # The selector reads its codebooks as Q4_0 rows or BF16 words.
+            # The selector reads its codebooks as Q4_0 rows or BF16 words. Q8_0 GGUF drafts
+            # (RadixArk's Qwen4 Q8_0 export) carry Q8_0 codebooks: dequantize them to BF16.
+            if codebook and fmt.name == GGUF_Q8_0.name:
+                raw = np.ascontiguousarray(source.tensor_bytes(tensor), dtype=np.uint8)
+                blocks = raw.reshape(int(shape[0]), -1)
+                values = dequantize_q8_0(blocks).astype("<f4")
+                u = values.view("<u4")
+                rounded = ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1)))
+                           >> np.uint32(16)).astype("<u2")
+                self.objects[object_id] = ("bf16", rounded.tobytes())
+                return TensorSpec(object_id, tuple(shape), "bf16", "contiguous_le_v1")
             if codebook and fmt.name != GGUF_Q4_0.name:
                 raise ValueError(f"{tensor}: {info.type_name} codebook; the selector reads Q4_0 "
                                  "rows or BF16 (--codebooks-gguf takes both codebooks from a Q4_0 "
@@ -256,6 +266,34 @@ class SafetensorsEncoded:
             yield quantize(values).tobytes()
 
 
+FEATURE_TAP_MODES = {"hc_mean": "stream_mean", "attn_mix": "attention_read"}
+FEATURE_TAPS = {"layer_input": "stream_mean", "attn_input": "attention_read"}
+
+
+def target_feature_for(encoded, raw_config, text, target_feature=None):
+    """The tap feature a drafter reads: explicit choice, its config's feature_tap_mode, its GGUF's
+    dflash.target_feature_tap, or the source/target default. Legacy Qwen4-35B-A3B GGUF drafters
+    (RadixArk, incoai) read the next layer's attention input without saying so; Qwen3.8-Flash-Next
+    GGUF drafters read the stream mean. SGLang safetensors releases read the attention input."""
+    if target_feature is not None:
+        return target_feature
+    mode = (raw_config.get("dflash_config") or {}).get("feature_tap_mode")
+    if mode is not None:
+        if mode not in FEATURE_TAP_MODES:
+            raise ValueError(f"dflash_config.feature_tap_mode must be hc_mean or attn_mix, got {mode!r}")
+        return FEATURE_TAP_MODES[mode]
+    if isinstance(encoded, Encoded):
+        tap = encoded.gguf.kv.get("dflash.target_feature_tap")
+        if tap is not None:
+            if tap not in FEATURE_TAPS:
+                raise ValueError(f"dflash.target_feature_tap must be layer_input or attn_input, got {tap!r}")
+            return FEATURE_TAPS[tap]
+        if text.get("hidden_size") == 2048 and text.get("num_experts") == 256:
+            return "attention_read"
+        return "stream_mean"
+    return "attention_read"
+
+
 def plan(base, encoded, raw_config, target_feature=None):
     """The drafter's component, objects, bindings and Uses beside the target's."""
     if "dflash2" in base.components or any(k.startswith("dflash2/") for k in base.bindings):
@@ -263,8 +301,8 @@ def plan(base, encoded, raw_config, target_feature=None):
     text = base.components.get("text", {}).get("config", {})
     if text.get("architectures") != ["Qwen4ExpForCausalLM"]:
         raise ValueError("expected the Flash-Next architecture")
-    feature = target_feature or ("stream_mean" if isinstance(encoded, Encoded) else "attention_read")
     raw_config = json.loads(json.dumps(raw_config))
+    feature = target_feature_for(encoded, raw_config, text, target_feature)
     if feature != "stream_mean":
         raw_config.setdefault("dflash_config", {})["target_feature"] = feature
     config = draft_config(raw_config, text, "dflash2")
@@ -389,8 +427,10 @@ def main():
                         help="safetensors projections: BF16 as released, or Q8_0 or Q4_0 blocks")
     parser.add_argument("--config", type=Path, required=True, help="the drafter's config.json")
     parser.add_argument("--target-feature", choices=("stream_mean", "attention_read"),
-                        help="what the drafter reads at its taps (default: stream_mean from "
-                             "--gguf, attention_read from --safetensors)")
+                        help="what the drafter reads at its taps (default: dflash_config."
+                             "feature_tap_mode, the GGUF's dflash.target_feature_tap, or "
+                             "attention_read for Qwen4-35B-A3B GGUF and SGLang safetensors "
+                             "drafters, stream_mean for Qwen3.8-Flash-Next)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source", action="append", default=[], metavar="KEY=VALUE",
                         help="provenance recorded with the attachment (repeatable)")

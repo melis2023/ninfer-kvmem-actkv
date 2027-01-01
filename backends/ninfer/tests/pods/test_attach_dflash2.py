@@ -66,9 +66,9 @@ def tensors(norm=1.5, extra=False):
     return out
 
 
-def inputs(root, proposal=False, **kwargs):
+def inputs(root, proposal=False, metadata=None, **kwargs):
     gguf_path, base_path = root / "drafter.gguf", root / "base.ninfer"
-    write_gguf(gguf_path, {"general.architecture": "dflash2"}, tensors(**kwargs))
+    write_gguf(gguf_path, {"general.architecture": "dflash2", **(metadata or {})}, tensors(**kwargs))
     config = {"architectures": ["Qwen4ExpForCausalLM"], "hidden_size": H, "vocab_size": VOCAB,
               "num_hidden_layers": 4, "hc_count": 4}
     specs = [TensorSpec("head", (VOCAB, H), "bf16", "contiguous_le_v1")]
@@ -152,14 +152,20 @@ def as_q8_0(entries):
 
 
 def test_codebooks_from_another_gguf(tmp_path):
-    # The selector reads Q4_0 or BF16 codebooks: a Q8_0 release's are refused, and a Q4_0 release
-    # of the same drafter supplies them beside the Q8_0 matrices.
+    # The selector reads Q4_0 or BF16 codebooks: a Q8_0 release's codebooks are dequantized to
+    # BF16 (RadixArk's Qwen4 Q8_0 export), and a Q4_0 release of the same drafter can still
+    # supply its Q4_0 codebooks beside the Q8_0 matrices.
     q4_path, base_path = inputs(tmp_path)
     q8_path, out = tmp_path / "drafter-q8_0.gguf", tmp_path / "mixed.ninfer"
     write_gguf(q8_path, {"general.architecture": "dflash2"}, as_q8_0(tensors()))
     with Artifact(base_path) as base, GGUFFile(q8_path) as q8, GGUFFile(q4_path) as q4:
-        with pytest.raises(ValueError, match="Q8_0 codebook"):
-            plan(base.directory, Encoded(q8), RAW)
+        only_out = tmp_path / "q8_0.ninfer"
+        attach(base, Encoded(q8), RAW, only_out)
+        with Artifact(only_out) as result:
+            d = result.directory
+            for role in ("predecessor", "successor"):
+                codebook = d.bindings[f"dflash2/candidate_selector/{role}_codebook"]["object"]
+                assert result.by_id[codebook].format == "bf16"
         report = attach(base, Encoded(q8, q4), RAW, out)
         with Artifact(out) as result:
             d = result.directory
@@ -308,3 +314,60 @@ def test_target_feature_refused(tmp_path):
     with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
         with pytest.raises(ValueError, match="target_feature"):
             attach(base, Encoded(gguf), raw, tmp_path / "no.ninfer")
+
+
+@pytest.mark.parametrize("tap, expected",
+                         [("attn_input", "attention_read"), ("layer_input", "stream_mean")])
+def test_gguf_target_feature_tap(tmp_path, tap, expected):
+    gguf_path, base_path = inputs(tmp_path, metadata={"dflash.target_feature_tap": tap})
+    out = tmp_path / "result.ninfer"
+    with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
+        attach(base, Encoded(gguf), RAW, out)
+    with Artifact(out) as result:
+        draft = result.directory.components["dflash2"]["config"]["dflash_config"]
+        assert draft.get("target_feature") == (None if expected == "stream_mean" else expected)
+
+
+def test_gguf_target_feature_tap_refused(tmp_path):
+    gguf_path, base_path = inputs(tmp_path, metadata={"dflash.target_feature_tap": "other"})
+    with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
+        with pytest.raises(ValueError, match="dflash.target_feature_tap"):
+            attach(base, Encoded(gguf), RAW, tmp_path / "no.ninfer")
+
+
+@pytest.mark.parametrize("mode, expected",
+                         [("attn_mix", "attention_read"), ("hc_mean", "stream_mean")])
+def test_feature_tap_mode(tmp_path, mode, expected):
+    gguf_path, base_path = inputs(tmp_path)
+    raw = {**RAW, "dflash_config": {**RAW["dflash_config"], "feature_tap_mode": mode}}
+    out = tmp_path / "result.ninfer"
+    with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
+        attach(base, Encoded(gguf), raw, out)
+    with Artifact(out) as result:
+        draft = result.directory.components["dflash2"]["config"]["dflash_config"]
+        assert draft.get("target_feature") == (None if expected == "stream_mean" else expected)
+        assert "feature_tap_mode" not in draft
+
+
+def test_feature_tap_mode_refused(tmp_path):
+    gguf_path, base_path = inputs(tmp_path)
+    raw = {**RAW, "dflash_config": {**RAW["dflash_config"], "feature_tap_mode": "other"}}
+    with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
+        with pytest.raises(ValueError, match="feature_tap_mode"):
+            attach(base, Encoded(gguf), raw, tmp_path / "no.ninfer")
+
+
+def test_target_feature_defaults_by_target():
+    from types import SimpleNamespace
+    from scripts.pods.attach_dflash2 import target_feature_for
+    dummy = Encoded(SimpleNamespace(tensors=set(), kv={}))
+    qwen4_35b = {"hidden_size": 2048, "num_experts": 256}
+    qwen38 = {"hidden_size": 2560, "num_experts": 512}
+    assert target_feature_for(dummy, RAW, qwen4_35b) == "attention_read"
+    assert target_feature_for(dummy, RAW, qwen38) == "stream_mean"
+    assert target_feature_for(dummy, RAW, {"hidden_size": 2048}) == "stream_mean"
+    tap = Encoded(SimpleNamespace(tensors=set(), kv={"dflash.target_feature_tap": "layer_input"}))
+    assert target_feature_for(tap, RAW, qwen4_35b) == "stream_mean"
+    mode = {**RAW, "dflash_config": {**RAW["dflash_config"], "feature_tap_mode": "hc_mean"}}
+    assert target_feature_for(dummy, mode, qwen4_35b) == "stream_mean"
+    assert target_feature_for(dummy, RAW, qwen4_35b, "stream_mean") == "stream_mean"
